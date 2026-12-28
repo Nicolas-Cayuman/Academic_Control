@@ -1,0 +1,13 @@
+# Rust
+/backend/target
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend
+/frontend/node_modules
+/frontend/dist
+
+# Runtime data
+/deploy/data
+.env
