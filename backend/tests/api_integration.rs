@@ -140,3 +140,102 @@ async fn semesters_and_subjects_crud_roundtrip() {
     assert_eq!(status, StatusCode::OK);
     assert!(list.as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn evaluations_calendar_filter_and_subject_grade_summary() {
+    let pool = init_pool("sqlite::memory:").await.unwrap();
+    let state = AppState {
+        pool,
+        materials_dir: PathBuf::from("/tmp/agenda-test-materials"),
+        ntfy_url: None,
+        static_dir: None,
+    };
+    let app = build_router(state);
+
+    let (_, sem) = send_json(
+        &app,
+        Method::POST,
+        "/api/semesters",
+        Some(json!({ "name": "2026-1" })),
+    )
+    .await;
+    let sem_id = sem["id"].as_i64().unwrap();
+
+    let (_, subj) = send_json(
+        &app,
+        Method::POST,
+        "/api/subjects",
+        Some(json!({ "semester_id": sem_id, "name": "Estructuras de Datos" })),
+    )
+    .await;
+    let subj_id = subj["id"].as_i64().unwrap();
+
+    // Weighted evaluation with grade 5.0 (30%)
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/evaluations",
+        Some(json!({
+            "subject_id": subj_id,
+            "title": "Certamen 1",
+            "kind": "prueba",
+            "due_date": "2026-04-10",
+            "weight_percent": 30.0,
+            "grade": 5.0,
+            "completed": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Unweighted general task (must appear in calendar, must not alter grade summary)
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/evaluations",
+        Some(json!({
+            "subject_id": subj_id,
+            "title": "Leer capítulo 3",
+            "kind": "tarea",
+            "due_date": "2026-04-15"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Out-of-range grade -> 400 Bad Request
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/evaluations",
+        Some(json!({
+            "subject_id": subj_id,
+            "title": "Nota inválida",
+            "kind": "prueba",
+            "weight_percent": 20.0,
+            "grade": 7.5
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Calendar date-range query
+    let (status, cal) = send_json(
+        &app,
+        Method::GET,
+        "/api/evaluations?from=2026-04-01&to=2026-04-30",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cal.as_array().unwrap().len(), 2);
+
+    // Subject grade summary reflects only weighted evaluation (30% at 5.0 -> need 3.57 on remaining 70% for 4.0)
+    let (status, subjects) = send_json(&app, Method::GET, "/api/subjects", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let summary = &subjects[0]["grade_summary"];
+    assert_eq!(summary["current_average"], 5.0);
+    assert_eq!(summary["evaluated_weight"], 30.0);
+    assert_eq!(summary["total_weight"], 30.0);
+    assert_eq!(summary["needed_for_pass"], 3.57);
+}

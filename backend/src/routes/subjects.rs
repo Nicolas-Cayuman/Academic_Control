@@ -6,7 +6,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
-use crate::{db::AppState, error::AppError};
+use crate::{
+    db::AppState,
+    domain::grades::{calculate_subject_grades, GradeInput, GradeSummary},
+    error::AppError,
+};
 
 #[derive(Debug, Serialize, FromRow)]
 pub struct Subject {
@@ -14,6 +18,20 @@ pub struct Subject {
     pub semester_id: i64,
     pub name: String,
     pub color: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SubjectWithGrades {
+    #[serde(flatten)]
+    pub subject: Subject,
+    pub grade_summary: GradeSummary,
+}
+
+#[derive(Debug, FromRow)]
+struct EvalGradeRow {
+    subject_id: i64,
+    weight_percent: Option<f64>,
+    grade: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,7 +55,7 @@ pub struct UpdateSubject {
 pub async fn list_subjects(
     State(state): State<AppState>,
     Query(filter): Query<SubjectFilter>,
-) -> Result<Json<Vec<Subject>>, AppError> {
+) -> Result<Json<Vec<SubjectWithGrades>>, AppError> {
     let target_semester_id = match filter.semester_id {
         Some(id) => Some(id),
         None => sqlx::query_scalar::<_, i64>(
@@ -51,14 +69,43 @@ pub async fn list_subjects(
         return Ok(Json(vec![]));
     };
 
-    let rows = sqlx::query_as::<_, Subject>(
+    let subjects = sqlx::query_as::<_, Subject>(
         "SELECT id, semester_id, name, color FROM subjects WHERE semester_id = ? ORDER BY name ASC",
     )
     .bind(semester_id)
     .fetch_all(&state.pool)
     .await?;
 
-    Ok(Json(rows))
+    let eval_rows = sqlx::query_as::<_, EvalGradeRow>(
+        "SELECT e.subject_id, e.weight_percent, e.grade
+         FROM evaluations e
+         JOIN subjects s ON s.id = e.subject_id
+         WHERE s.semester_id = ?",
+    )
+    .bind(semester_id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let result = subjects
+        .into_iter()
+        .map(|subject| {
+            let inputs: Vec<GradeInput> = eval_rows
+                .iter()
+                .filter(|r| r.subject_id == subject.id)
+                .map(|r| GradeInput {
+                    weight_percent: r.weight_percent,
+                    grade: r.grade,
+                })
+                .collect();
+            let grade_summary = calculate_subject_grades(&inputs, 4.0);
+            SubjectWithGrades {
+                subject,
+                grade_summary,
+            }
+        })
+        .collect();
+
+    Ok(Json(result))
 }
 
 pub async fn create_subject(
