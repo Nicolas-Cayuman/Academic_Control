@@ -239,3 +239,122 @@ async fn evaluations_calendar_filter_and_subject_grade_summary() {
     assert_eq!(summary["total_weight"], 30.0);
     assert_eq!(summary["needed_for_pass"], 3.57);
 }
+
+#[tokio::test]
+async fn schedule_overrides_pause_and_summary_endpoint() {
+    let pool = init_pool("sqlite::memory:").await.unwrap();
+    let state = AppState {
+        pool,
+        materials_dir: PathBuf::from("/tmp/agenda-test-materials"),
+        ntfy_url: None,
+        static_dir: None,
+    };
+    let app = build_router(state);
+
+    let (_, sem) = send_json(
+        &app,
+        Method::POST,
+        "/api/semesters",
+        Some(json!({ "name": "2026-1" })),
+    )
+    .await;
+    let sem_id = sem["id"].as_i64().unwrap();
+
+    let (_, subj) = send_json(
+        &app,
+        Method::POST,
+        "/api/subjects",
+        Some(json!({ "semester_id": sem_id, "name": "Sistemas Operativos" })),
+    )
+    .await;
+    let subj_id = subj["id"].as_i64().unwrap();
+
+    // Monday (weekday 1), 08:30-10:00 (510, duration 90), base room B-201
+    let (status, block) = send_json(
+        &app,
+        Method::POST,
+        "/api/schedule",
+        Some(json!({
+            "subject_id": subj_id,
+            "weekday": 1,
+            "start_minute": 510,
+            "duration_minutes": 90,
+            "room": "B-201"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let block_id = block["id"].as_i64().unwrap();
+
+    // Single-day room override ONLY for Monday 2026-03-16 -> Lab 3
+    let (status, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/schedule/{block_id}/overrides/2026-03-16"),
+        Some(json!({ "room": "Lab 3" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Create 4 upcoming tasks -> summary must return only the 3 closest ones
+    for (title, due) in [
+        ("Tarea 4", "2026-03-30"),
+        ("Tarea 1", "2026-03-18"),
+        ("Tarea 3", "2026-03-25"),
+        ("Tarea 2", "2026-03-20"),
+    ] {
+        let (status, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/evaluations",
+            Some(json!({
+                "subject_id": subj_id,
+                "title": title,
+                "kind": "tarea",
+                "due_date": due
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    // Pause notifications toggle
+    let (status, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/settings/notifications-paused",
+        Some(json!({ "paused": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Summary on 2026-03-16 at 09:00 (540): overridden room "Lab 3", 3 closest tasks sorted
+    let (status, sum_override) = send_json(
+        &app,
+        Method::GET,
+        "/api/summary?date=2026-03-16&now_minute=540",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sum_override["current_class"]["room"], "Lab 3");
+    assert_eq!(sum_override["current_class"]["is_overridden"], true);
+    assert_eq!(sum_override["notifications_paused"], true);
+    let tasks = sum_override["upcoming_tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 3);
+    assert_eq!(tasks[0]["title"], "Tarea 1");
+    assert_eq!(tasks[1]["title"], "Tarea 2");
+    assert_eq!(tasks[2]["title"], "Tarea 3");
+
+    // Summary on next Monday 2026-03-23 at 09:00 (540): back to base room "B-201"
+    let (status, sum_base) = send_json(
+        &app,
+        Method::GET,
+        "/api/summary?date=2026-03-23&now_minute=540",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sum_base["current_class"]["room"], "B-201");
+    assert_eq!(sum_base["current_class"]["is_overridden"], false);
+}
