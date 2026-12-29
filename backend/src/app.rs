@@ -1,11 +1,11 @@
 use axum::{
-    routing::{get, patch},
+    routing::{get, patch, put},
     Router,
 };
 
 use crate::{
     db::AppState,
-    routes::{evaluations, semesters, subjects},
+    routes::{evaluations, schedule, semesters, subjects, summary},
 };
 
 pub fn build_router(state: AppState) -> Router {
@@ -34,5 +34,22 @@ pub fn build_router(state: AppState) -> Router {
             "/api/evaluations/{id}",
             patch(evaluations::update_evaluation).delete(evaluations::delete_evaluation),
         )
+        .route(
+            "/api/schedule",
+            get(schedule::list_schedule).post(schedule::create_schedule_block),
+        )
+        .route(
+            "/api/schedule/{id}",
+            patch(schedule::update_schedule_block).delete(schedule::delete_schedule_block),
+        )
+        .route(
+            "/api/schedule/{id}/overrides/{date}",
+            put(schedule::upsert_room_override).delete(schedule::delete_room_override),
+        )
+        .route(
+            "/api/settings/notifications-paused",
+            get(schedule::get_notifications_paused).put(schedule::set_notifications_paused),
+        )
+        .route("/api/summary", get(summary::get_summary))
         .with_state(state)
 }
