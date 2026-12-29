@@ -5,7 +5,7 @@ use axum::{
 
 use crate::{
     db::AppState,
-    routes::{semesters, subjects},
+    routes::{evaluations, semesters, subjects},
 };
 
 pub fn build_router(state: AppState) -> Router {
@@ -25,6 +25,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/subjects/{id}",
             patch(subjects::update_subject).delete(subjects::delete_subject),
+        )
+        .route(
+            "/api/evaluations",
+            get(evaluations::list_evaluations).post(evaluations::create_evaluation),
+        )
+        .route(
+            "/api/evaluations/{id}",
+            patch(evaluations::update_evaluation).delete(evaluations::delete_evaluation),
         )
         .with_state(state)
 }
