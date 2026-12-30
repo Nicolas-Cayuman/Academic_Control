@@ -1,14 +1,24 @@
 use axum::{
-    routing::{get, patch, put},
+    extract::DefaultBodyLimit,
+    routing::{delete, get, patch, put},
     Router,
 };
 
 use crate::{
     db::AppState,
-    routes::{evaluations, schedule, semesters, subjects, summary},
+    routes::{evaluations, materials, schedule, semesters, subjects, summary},
 };
 
+const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
+
 pub fn build_router(state: AppState) -> Router {
+    let upload_routes = Router::new()
+        .route(
+            "/api/subjects/{id}/materials",
+            get(materials::list_materials).post(materials::upload_material),
+        )
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES));
+
     Router::new()
         .route(
             "/api/semesters",
@@ -51,5 +61,8 @@ pub fn build_router(state: AppState) -> Router {
             get(schedule::get_notifications_paused).put(schedule::set_notifications_paused),
         )
         .route("/api/summary", get(summary::get_summary))
+        .merge(upload_routes)
+        .route("/api/materials/{id}/file", get(materials::serve_material_file))
+        .route("/api/materials/{id}", delete(materials::delete_material))
         .with_state(state)
 }

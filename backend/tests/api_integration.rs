@@ -358,3 +358,103 @@ async fn schedule_overrides_pause_and_summary_endpoint() {
     assert_eq!(sum_base["current_class"]["room"], "B-201");
     assert_eq!(sum_base["current_class"]["is_overridden"], false);
 }
+
+#[tokio::test]
+async fn materials_upload_download_and_delete_roundtrip() {
+    let materials_dir =
+        std::env::temp_dir().join(format!("agenda-materials-test-{}", uuid::Uuid::new_v4()));
+    let pool = init_pool("sqlite::memory:").await.unwrap();
+    let state = AppState {
+        pool,
+        materials_dir: materials_dir.clone(),
+        ntfy_url: None,
+        static_dir: None,
+    };
+    let app = build_router(state);
+
+    let (_, sem) = send_json(
+        &app,
+        Method::POST,
+        "/api/semesters",
+        Some(json!({ "name": "2026-1" })),
+    )
+    .await;
+    let sem_id = sem["id"].as_i64().unwrap();
+
+    let (_, subj) = send_json(
+        &app,
+        Method::POST,
+        "/api/subjects",
+        Some(json!({ "semester_id": sem_id, "name": "Álgebra Lineal" })),
+    )
+    .await;
+    let subj_id = subj["id"].as_i64().unwrap();
+
+    // Upload a file with a path-traversal filename
+    let boundary = "----AgendaTestBoundary";
+    let multipart_body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"../../guia1.pdf\"\r\n\
+         Content-Type: application/pdf\r\n\r\n\
+         %PDF-1.4 sample content\r\n\
+         --{boundary}--\r\n"
+    );
+
+    let upload_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/subjects/{subj_id}/materials"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(multipart_body))
+        .unwrap();
+
+    let resp = app.clone().oneshot(upload_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let created: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(created["original_name"], "guia1.pdf");
+    let mat_id = created["id"].as_i64().unwrap();
+    let stored_name = created["stored_name"].as_str().unwrap().to_string();
+    assert!(materials_dir.join(&stored_name).exists());
+
+    // Inline view by default
+    let inline_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/materials/{mat_id}/file"))
+        .body(Body::empty())
+        .unwrap();
+    let inline_resp = app.clone().oneshot(inline_req).await.unwrap();
+    assert_eq!(inline_resp.status(), StatusCode::OK);
+    assert_eq!(
+        inline_resp.headers().get("content-disposition").unwrap(),
+        "inline; filename=\"guia1.pdf\""
+    );
+
+    // Attachment download when ?download=1
+    let dl_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/materials/{mat_id}/file?download=1"))
+        .body(Body::empty())
+        .unwrap();
+    let dl_resp = app.clone().oneshot(dl_req).await.unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    assert_eq!(
+        dl_resp.headers().get("content-disposition").unwrap(),
+        "attachment; filename=\"guia1.pdf\""
+    );
+
+    // Delete removes both DB record and disk file
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/materials/{mat_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!materials_dir.join(&stored_name).exists());
+
+    let _ = std::fs::remove_dir_all(&materials_dir);
+}
